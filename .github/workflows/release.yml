@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild and publish even if the pinned version matches"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31
+
+      - name: Resolve latest upstream version
+        id: latest
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version="$(curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            https://api.github.com/repos/boxdot/gurk-rs/releases/latest | jq -r .tag_name)"
+          version="${version#v}"
+          test -n "$version"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Compare with pinned version
+        id: check
+        run: |
+          current="$(jq -r .version version.json)"
+          echo "pinned=${current}" >> "$GITHUB_OUTPUT"
+          if [ "$current" = "${{ steps.latest.outputs.version }}" ] && [ "${{ inputs.force }}" != "true" ]; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build static binary
+        id: build
+        if: steps.check.outputs.new == 'true'
+        env:
+          VERSION: ${{ steps.latest.outputs.version }}
+        run: |
+          src_hash="$(nix store prefetch-file --json --unpack \
+            "https://github.com/boxdot/gurk-rs/archive/refs/tags/v${VERSION}.tar.gz" | jq -r .hash)"
+          jq --arg v "$VERSION" --arg h "$src_hash" \
+            '.version = $v | .srcHash = $h | .assets = {}' version.json > version.json.tmp
+          mv version.json.tmp version.json
+
+          out="$(nix build --no-link --print-out-paths '.#static^out')"
+          install -m755 "$out/bin/gurk" gurk-linux-x86_64
+          bin_sha="$(nix hash file --type sha256 --sri gurk-linux-x86_64)"
+
+          jq --arg s "$bin_sha" '.assets["x86_64-linux"] = $s' version.json > version.json.tmp
+          mv version.json.tmp version.json
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release asset
+        if: steps.build.outputs.publish == 'true'
+        env:
+          VERSION: ${{ steps.latest.outputs.version }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "v${VERSION}" >/dev/null 2>&1; then
+            gh release create "v${VERSION}" --title "gurk ${VERSION}" \
+              --notes "Static gurk ${VERSION} with modal keybindings and leader sequences."
+          fi
+          gh release upload "v${VERSION}" gurk-linux-x86_64 --clobber
+
+      # The published asset must satisfy the flake's fixed-output check before
+      # the commit points consumers at it.
+      - name: Verify the flake can consume the asset
+        if: steps.build.outputs.publish == 'true'
+        run: nix build --no-link .#default
+
+      - name: Commit and tag
+        if: steps.build.outputs.publish == 'true'
+        env:
+          VERSION: ${{ steps.latest.outputs.version }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          gh auth setup-git
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git add version.json flake.lock
+          if ! git diff --cached --quiet; then
+            git commit -m "release: gurk ${VERSION}"
+            git push origin HEAD:main
+          fi
+          git tag -f "v${VERSION}"
+          git tag -f latest
+          git push --force origin "v${VERSION}" latest
+
+      - name: Open issue when the build fails
+        if: failure()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.latest.outputs.version }}
+        run: |
+          gh issue create -R "${GITHUB_REPOSITORY}" \
+            --title "gurk ${VERSION}: build failed" \
+            --body "The release build for gurk ${VERSION} failed, most likely because modal-keybindings.patch no longer applies. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"

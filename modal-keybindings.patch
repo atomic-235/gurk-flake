@@ -1,0 +1,892 @@
+diff --git a/README.md b/README.md
+index 68c95e8..fc3582e 100644
+--- a/README.md
++++ b/README.md
+@@ -175,13 +175,25 @@ The data directory (for messages, Signal database, attachments) is determined by
+ ## Custom keybindings
+ The default keybindings can be overwritten at startup by configuring
+ keybindings in `gurk.toml` using the format `keybindings.<mode>.<keycombination> =
+-"<command>"`. Valid commands are `anywhere`, `normal`, `message_selected`,
++"<command>"`. Valid commands are `anywhere`, `insert`, `normal`, `message_selected`,
+ `channel_modal`, `multiline`, and `help`. Valid key combination specifiers are e.g. `left,
+-alt-j, ctrl-f, backspace, pagedown`. The default keybindings can be disabled by
++alt-j, ctrl-f, backspace, pagedown`. Multiple keys in sequence are separated by whitespace,
++e.g. `"space e" = "toggle_channel_list"`. The default keybindings can be disabled by
+ setting `default_keybindings = false`. An empty command removes an existing
+ binding if it exists in the given mode. Configuration troubleshooted by running
+ `RUST_LOG=gurk=trace,presage=trace,libsignal=trace gurk --verbose` and examining the resulting `gurk.log`.
+ 
++### Modal keybindings
++Set `modal_keybindings = true` for vim-like modes. Gurk starts in Insert mode where
++printable keys edit the message; `esc` switches to Normal mode, where keys and
++key sequences are commands and unbound printable keys are ignored. Defaults in
++Normal mode include `i`/`a` to return to Insert mode, `h`/`j`/`k`/`l` for
++cursor/message movement, and leader sequences `space e` (toggle channel list),
++`space p` (channel picker) and `space m` (toggle mute).
++
++The default modal keybindings are stored under `insert` and `normal` modes.
++Legacy non-modal bindings remain under `normal` when `modal_keybindings = false`.
++
+ ### Supported commands
+ ```
+ help
+@@ -207,6 +219,12 @@ delete_message
+ open_url
+ open_file
+ toggle_mute_channel
++toggle_channel_list
++enter_normal_mode
++enter_insert_mode
++append_insert_mode
++insert_mode_at_start
++insert_mode_at_end
+ ```
+ 
+ ### Example configuration
+@@ -215,6 +233,7 @@ toggle_mute_channel
+ display_name = "Your name"
+ 
+ default_keybindings = true
++# modal_keybindings = true
+ 
+ [keybindings.anywhere]
+ ctrl-c = ""
+diff --git a/src/app/input.rs b/src/app/input.rs
+index b88d014..985d414 100644
+--- a/src/app/input.rs
++++ b/src/app/input.rs
+@@ -13,7 +13,8 @@ use presage::libsignal_service::sender::AttachmentSpec;
+ use tracing::{error, info};
+ 
+ use crate::command::{
+-    Command, DirectionVertical, MoveAmountText, MoveAmountVisual, MoveDirection, Widget, WindowMode,
++    Command, DirectionVertical, KeySequence, ModeKeybinding, MoveAmountText, MoveAmountVisual,
++    MoveDirection, Widget, WindowMode,
+ };
+ use crate::data::{ChannelId, Message};
+ use crate::storage::MessageId;
+@@ -21,6 +22,39 @@ use crate::util::{ATTACHMENT_REGEX, URL_REGEX};
+ 
+ use super::{App, HandleReactionOptions, open_file, open_url, to_emoji};
+ 
++enum KeyResolution {
++    Command(Command),
++    Pending,
++    NotBound,
++}
++
++enum SequenceMatch<'a> {
++    Exact(&'a Command),
++    Prefix,
++}
++
++fn match_sequence<'a>(
++    mode_keybindings: &'a ModeKeybinding,
++    modes: &[WindowMode],
++    seq: &KeySequence,
++) -> Option<SequenceMatch<'a>> {
++    for mode in modes {
++        if let Some(kb) = mode_keybindings.get(mode)
++            && let Some(cmd) = kb.get(seq)
++        {
++            return Some(SequenceMatch::Exact(cmd));
++        }
++    }
++    for mode in modes {
++        if let Some(kb) = mode_keybindings.get(mode)
++            && kb.keys().any(|candidate| seq.is_prefix_of(candidate))
++        {
++            return Some(SequenceMatch::Prefix);
++        }
++    }
++    None
++}
++
+ impl App {
+     async fn on_command(&mut self, command: Command) -> anyhow::Result<()> {
+         match command {
+@@ -111,14 +145,49 @@ impl App {
+             Command::OpenEditor => {
+                 self.open_editor_requested = true;
+             }
++            Command::EnterNormalMode => {
++                if !self.reset_editing() {
++                    self.reset_message_selection();
++                }
++                self.is_insert_mode = false;
++                self.pending_keys.clear();
++            }
++            Command::EnterInsertMode => {
++                self.is_insert_mode = true;
++                self.pending_keys.clear();
++            }
++            Command::AppendInsertMode => {
++                self.get_input().on_right();
++                self.is_insert_mode = true;
++                self.pending_keys.clear();
++            }
++            Command::InsertModeAtStart => {
++                self.get_input().on_home();
++                self.is_insert_mode = true;
++                self.pending_keys.clear();
++            }
++            Command::InsertModeAtEnd => {
++                self.get_input().on_end();
++                self.is_insert_mode = true;
++                self.pending_keys.clear();
++            }
+             Command::NoOp => {}
+         }
+         Ok(())
+     }
+ 
++    fn is_modal_normal_mode(&self) -> bool {
++        self.config.modal_keybindings
++            && !self.is_insert_mode
++            && !self.is_help()
++            && !self.is_select_channel_shown()
++    }
++
+     pub async fn on_key(&mut self, key: KeyEvent) -> anyhow::Result<()> {
++        let modal_normal = self.is_modal_normal_mode();
+         if key.code == KeyCode::Tab
+             && !self.select_channel.is_shown
++            && !modal_normal
+             && self.input.try_complete_emoji()
+         {
+             return Ok(());
+@@ -126,51 +195,56 @@ impl App {
+         // Tab not consumed or different key, stop any active completion cycle.
+         self.input.completion_partial = None;
+ 
+-        if let Some(cmd) = self.event_to_command(&key) {
+-            self.on_command(cmd.clone()).await?;
+-        } else {
+-            match key.code {
+-                KeyCode::Char('\r') => self.get_input().put_char('\n'),
+-                KeyCode::Enter => {
+-                    if !self.select_channel.is_shown {
+-                        if self.is_multiline_input {
+-                            self.get_input().new_line();
+-                        } else if !self.input.data.is_empty() {
+-                            if let Some(channel_id) = self.selected_channel_id() {
+-                                self.send_input(channel_id);
+-                            }
+-                        } else {
+-                            // input is empty
+-                            self.try_open_url_or_file();
++        match self.resolve_key(&key) {
++            KeyResolution::Command(cmd) => {
++                self.on_command(cmd).await?;
++                return Ok(());
++            }
++            KeyResolution::Pending => return Ok(()),
++            KeyResolution::NotBound => {}
++        }
++
++        match key.code {
++            KeyCode::Char('\r') if !modal_normal => self.get_input().put_char('\n'),
++            KeyCode::Enter => {
++                if !self.select_channel.is_shown {
++                    if self.is_multiline_input {
++                        self.get_input().new_line();
++                    } else if !self.input.data.is_empty() {
++                        if let Some(channel_id) = self.selected_channel_id() {
++                            self.send_input(channel_id);
+                         }
+-                    } else if self.select_channel.is_shown
+-                        && let Some(channel_id) = self.select_channel.selected_channel_id().copied()
+-                    {
+-                        self.select_channel.is_shown = false;
+-                        let old = self.selected_channel_id();
+-                        let idx = self
+-                            .channels
+-                            .items
+-                            .iter()
+-                            .position(|channel| channel.id == channel_id)
+-                            .context("channel disappeared during channel select popup")?;
+-                        self.channels.state.select(Some(idx));
+-                        let new = self.selected_channel_id();
+-                        self.swap_channel_draft(old, new);
+-                        self.on_channel_changed();
++                    } else {
++                        // input is empty
++                        self.try_open_url_or_file();
+                     }
++                } else if self.select_channel.is_shown
++                    && let Some(channel_id) = self.select_channel.selected_channel_id().copied()
++                {
++                    self.select_channel.is_shown = false;
++                    let old = self.selected_channel_id();
++                    let idx = self
++                        .channels
++                        .items
++                        .iter()
++                        .position(|channel| channel.id == channel_id)
++                        .context("channel disappeared during channel select popup")?;
++                    self.channels.state.select(Some(idx));
++                    let new = self.selected_channel_id();
++                    self.swap_channel_draft(old, new);
++                    self.on_channel_changed();
+                 }
+-                KeyCode::Esc if !self.reset_editing() => {
+-                    self.reset_message_selection();
+-                }
+-                KeyCode::Char(c) => {
+-                    self.get_input().put_char(c);
+-                    if c == ':' {
+-                        self.get_input().convert_emoji_on_colon();
+-                    }
++            }
++            KeyCode::Esc if !self.reset_editing() => {
++                self.reset_message_selection();
++            }
++            KeyCode::Char(c) if !modal_normal => {
++                self.get_input().put_char(c);
++                if c == ':' {
++                    self.get_input().convert_emoji_on_colon();
+                 }
+-                _ => {}
+             }
++            _ => {}
+         }
+         Ok(())
+     }
+@@ -390,13 +464,28 @@ impl App {
+         Some(())
+     }
+ 
+-    pub fn event_to_command<'r>(&'r self, event: &KeyEvent) -> Option<&'r Command> {
+-        let mut combiner = Combiner::default();
+-        let keys_pressed = combiner.transform(*event)?;
+-        let modes = if self.is_help() {
++    fn active_modes(&self) -> Vec<WindowMode> {
++        if self.is_help() {
+             vec![WindowMode::Anywhere, WindowMode::Help]
+         } else if self.is_select_channel_shown() {
+             vec![WindowMode::Anywhere, WindowMode::ChannelModal]
++        } else if self.config.modal_keybindings {
++            let input_mode = if self.is_insert_mode {
++                WindowMode::Insert
++            } else {
++                WindowMode::Normal
++            };
++            if self.is_multiline_input {
++                vec![WindowMode::Anywhere, WindowMode::Multiline, input_mode]
++            } else if self.input.is_empty() {
++                vec![
++                    WindowMode::Anywhere,
++                    WindowMode::MessageSelected,
++                    input_mode,
++                ]
++            } else {
++                vec![WindowMode::Anywhere, input_mode]
++            }
+         } else if self.is_multiline_input {
+             vec![
+                 WindowMode::Anywhere,
+@@ -411,19 +500,53 @@ impl App {
+             ]
+         } else {
+             vec![WindowMode::Anywhere, WindowMode::Normal]
++        }
++    }
++
++    fn resolve_key(&mut self, event: &KeyEvent) -> KeyResolution {
++        let mut combiner = Combiner::default();
++        let Some(keys_pressed) = combiner.transform(*event) else {
++            return KeyResolution::NotBound;
+         };
+-        for mode in modes {
+-            if let Some(kb) = self.mode_keybindings.get(&mode)
+-                && let Some(cmd) = kb.get(&keys_pressed)
+-            {
+-                return Some(cmd);
++        let modes = self.active_modes();
++
++        if !self.pending_keys.is_empty() {
++            let mut candidate = self.pending_keys.clone();
++            candidate.push(keys_pressed);
++            let seq = KeySequence::new(candidate.clone());
++            match match_sequence(&self.mode_keybindings, &modes, &seq) {
++                Some(SequenceMatch::Exact(cmd)) => {
++                    self.pending_keys.clear();
++                    return KeyResolution::Command(cmd.clone());
++                }
++                Some(SequenceMatch::Prefix) => {
++                    self.pending_keys = candidate;
++                    return KeyResolution::Pending;
++                }
++                None => {
++                    self.pending_keys.clear();
++                }
+             }
+         }
+-        if self.is_help() {
+-            // Swallow event
+-            Some(&Command::NoOp)
+-        } else {
+-            None
++
++        let seq = KeySequence::single(keys_pressed);
++        match match_sequence(&self.mode_keybindings, &modes, &seq) {
++            Some(SequenceMatch::Exact(cmd)) => {
++                self.pending_keys.clear();
++                KeyResolution::Command(cmd.clone())
++            }
++            Some(SequenceMatch::Prefix) => {
++                self.pending_keys = vec![keys_pressed];
++                KeyResolution::Pending
++            }
++            None => {
++                self.pending_keys.clear();
++                if self.is_help() {
++                    KeyResolution::Command(Command::NoOp)
++                } else {
++                    KeyResolution::NotBound
++                }
++            }
+         }
+     }
+ 
+diff --git a/src/app/mod.rs b/src/app/mod.rs
+index 8bc4eb5..34fdcd0 100644
+--- a/src/app/mod.rs
++++ b/src/app/mod.rs
+@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
+ use std::path::Path;
+ 
+ use anyhow::Context as _;
++use crokey::KeyCombination;
+ use itertools::Itertools;
+ use regex::Regex;
+ use tokio::sync::mpsc;
+@@ -63,6 +64,10 @@ pub struct App {
+     /// Users whose profile name is being resolved via Signal server
+     resolving_profile_names: HashSet<Uuid>,
+     pub mode_keybindings: ModeKeybinding,
++    /// Whether the input is currently in Insert mode (modal keybindings only)
++    is_insert_mode: bool,
++    /// Pending keys of a multi-key sequence
++    pending_keys: Vec<KeyCombination>,
+     /// When the current channel was selected (for dwell-based timer activation)
+     channel_selected_at: std::time::Instant,
+     /// Channel whose message timers have been activated (avoids repeated scanning)
+@@ -97,8 +102,12 @@ impl App {
+ 
+         let (event_tx, event_rx) = mpsc::unbounded_channel();
+ 
+-        let mode_keybindings = get_keybindings(&config.keybindings, config.default_keybindings)
+-            .expect("keybinding configuration failed");
++        let mode_keybindings = get_keybindings(
++            &config.keybindings,
++            config.default_keybindings,
++            config.modal_keybindings,
++        )
++        .expect("keybinding configuration failed");
+ 
+         let next_expiring_at = storage.next_expiring_at();
+         let images = ImageCache::new(config.image_height, event_tx.clone());
+@@ -128,6 +137,8 @@ impl App {
+             names_cache: Default::default(),
+             resolving_profile_names: Default::default(),
+             mode_keybindings,
++            is_insert_mode: true,
++            pending_keys: Vec::new(),
+             channel_selected_at: std::time::Instant::now(),
+             timers_activated_for: None,
+             next_expiring_at,
+@@ -304,6 +315,10 @@ impl App {
+         self.select_channel.is_shown
+     }
+ 
++    pub fn is_insert_mode(&self) -> bool {
++        self.is_insert_mode
++    }
++
+     pub fn is_channel_list_shown(&self) -> bool {
+         self.show_channel_list
+     }
+diff --git a/src/command.rs b/src/command.rs
+index 5a5f188..f568800 100644
+--- a/src/command.rs
++++ b/src/command.rs
+@@ -1,15 +1,89 @@
+ use std::collections::HashMap;
++use std::fmt;
+ use std::str::FromStr;
+ 
+ use crokey::KeyCombination;
+-use serde::{Deserialize, Serialize};
++use serde::{Deserialize, Deserializer, Serialize, Serializer};
+ use strum::{EnumIter, EnumProperty, EnumString, VariantNames};
+ 
+ use crate::app::to_emoji;
+ 
+-pub type KeybindingConfig = HashMap<KeyCombination, String>;
++/// One or more key combinations pressed in sequence, e.g. `space e`.
++///
++/// A single combination is the common case; multi-key sequences are used for
++/// leader-style bindings such as `space e`.
++#[derive(Clone, Debug, Eq, PartialEq, Hash)]
++pub struct KeySequence(Vec<KeyCombination>);
++
++impl KeySequence {
++    pub fn new(keys: Vec<KeyCombination>) -> Self {
++        Self(keys)
++    }
++
++    pub fn single(key: KeyCombination) -> Self {
++        Self(vec![key])
++    }
++
++    pub fn len(&self) -> usize {
++        self.0.len()
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.0.is_empty()
++    }
++
++    pub fn keys(&self) -> &[KeyCombination] {
++        &self.0
++    }
++
++    pub fn is_prefix_of(&self, other: &Self) -> bool {
++        self.0.len() < other.0.len() && other.0.starts_with(&self.0)
++    }
++}
++
++impl FromStr for KeySequence {
++    type Err = String;
++
++    fn from_str(s: &str) -> Result<Self, Self::Err> {
++        let keys = s
++            .split_whitespace()
++            .map(|part| crokey::parse(part).map_err(|error| error.to_string()))
++            .collect::<Result<Vec<_>, _>>()?;
++        if keys.is_empty() {
++            return Err("empty key sequence".to_string());
++        }
++        Ok(Self(keys))
++    }
++}
++
++impl fmt::Display for KeySequence {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let keys = self
++            .0
++            .iter()
++            .map(ToString::to_string)
++            .collect::<Vec<_>>()
++            .join(" ");
++        f.write_str(&keys)
++    }
++}
++
++impl Serialize for KeySequence {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        serializer.collect_str(self)
++    }
++}
++
++impl<'de> Deserialize<'de> for KeySequence {
++    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
++        let raw = String::deserialize(deserializer)?;
++        raw.parse().map_err(serde::de::Error::custom)
++    }
++}
++
++pub type KeybindingConfig = HashMap<KeySequence, String>;
+ pub type ModeKeybindingConfig = HashMap<WindowMode, KeybindingConfig>;
+-pub type Keybinding = HashMap<KeyCombination, Command>;
++pub type Keybinding = HashMap<KeySequence, Command>;
+ pub type ModeKeybinding = HashMap<WindowMode, Keybinding>;
+ 
+ #[derive(
+@@ -137,6 +211,7 @@ pub enum WindowMode {
+     Multiline,
+     MessageSelected,
+     Normal,
++    Insert,
+ }
+ 
+ #[derive(
+@@ -236,6 +311,16 @@ pub enum Command {
+     DeleteMessage,
+     #[strum(props(desc = "Force full screen redraw"))]
+     Redraw,
++    #[strum(props(desc = "Switch to normal mode"))]
++    EnterNormalMode,
++    #[strum(props(desc = "Switch to insert mode"))]
++    EnterInsertMode,
++    #[strum(props(desc = "Switch to insert mode after the cursor"))]
++    AppendInsertMode,
++    #[strum(props(desc = "Switch to insert mode at the start of the line"))]
++    InsertModeAtStart,
++    #[strum(props(desc = "Switch to insert mode at the end of the line"))]
++    InsertModeAtEnd,
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -551,6 +636,41 @@ pagedown = "scroll help down entry"
+ pageup = "scroll help up entry"
+ "#;
+ 
++fn default_modal_keybindings() -> ModeKeybindingConfig {
++    let mut keybindings: ModeKeybindingConfig =
++        toml::from_str(DEFAULT_KEYBINDINGS).expect("default keybindings are valid");
++    let legacy_normal = keybindings
++        .remove(&WindowMode::Normal)
++        .expect("normal keybindings exist");
++
++    let mut insert = legacy_normal.clone();
++    insert.insert(
++        KeySequence::from_str("esc").unwrap(),
++        "enter_normal_mode".to_string(),
++    );
++    keybindings.insert(WindowMode::Insert, insert);
++
++    let mut normal = legacy_normal;
++    let mut bind = |key: &str, cmd: &str| {
++        normal.insert(KeySequence::from_str(key).unwrap(), cmd.to_string());
++    };
++    bind("h", "move_text previous character");
++    bind("l", "move_text next character");
++    bind("j", "select_message next entry");
++    bind("k", "select_message previous entry");
++    bind("i", "enter_insert_mode");
++    bind("a", "append_insert_mode");
++    bind("shift-i", "insert_mode_at_start");
++    bind("shift-a", "insert_mode_at_end");
++    bind("o", "enter_insert_mode");
++    bind("space e", "toggle_channel_list");
++    bind("space p", "toggle_channel_modal");
++    bind("space m", "toggle_mute_channel");
++    keybindings.insert(WindowMode::Normal, normal);
++
++    keybindings
++}
++
+ fn merge_keybinding_configs(mkb1: &mut ModeKeybindingConfig, mkb2: ModeKeybindingConfig) {
+     for (mode, kb2) in mkb2 {
+         mkb1.entry(mode).or_default().extend(kb2);
+@@ -560,9 +680,14 @@ fn merge_keybinding_configs(mkb1: &mut ModeKeybindingConfig, mkb2: ModeKeybindin
+ pub fn get_keybindings(
+     keybinding_config: &ModeKeybindingConfig,
+     default_bindings: bool,
++    modal_keybindings: bool,
+ ) -> Result<ModeKeybinding, CommandParseError> {
+     let mut keybindings = if default_bindings {
+-        toml::from_str(DEFAULT_KEYBINDINGS).unwrap()
++        if modal_keybindings {
++            default_modal_keybindings()
++        } else {
++            toml::from_str(DEFAULT_KEYBINDINGS).unwrap()
++        }
+     } else {
+         HashMap::new()
+     };
+@@ -582,10 +707,10 @@ fn parse_mode_keybindings(
+ 
+ fn parse_keybindings(kbc: &KeybindingConfig) -> Result<Keybinding, CommandParseError> {
+     let mut keybindings = Keybinding::new();
+-    for (&k, cmd) in kbc {
++    for (k, cmd) in kbc {
+         // Allows removing bindings
+         if !cmd.trim().is_empty() {
+-            keybindings.insert(k, parse(cmd)?);
++            keybindings.insert(k.clone(), parse(cmd)?);
+         }
+     }
+     Ok(keybindings)
+@@ -604,14 +729,15 @@ mod tests {
+ 
+     #[test]
+     fn default_keybindings_parse() {
+-        get_keybindings(&ModeKeybindingConfig::new(), true).unwrap();
++        get_keybindings(&ModeKeybindingConfig::new(), true, false).unwrap();
++        get_keybindings(&ModeKeybindingConfig::new(), true, true).unwrap();
+     }
+ 
+     #[test]
+     fn custom_keybindings() {
+         let bindings: ModeKeybindingConfig =
+             toml::from_str("[normal]\n  F1 = \"\"\n  ctrl-h = \"help\"\n").unwrap();
+-        get_keybindings(&bindings, true).unwrap();
+-        get_keybindings(&bindings, false).unwrap();
++        get_keybindings(&bindings, true, false).unwrap();
++        get_keybindings(&bindings, false, false).unwrap();
+     }
+ }
+diff --git a/src/config.rs b/src/config.rs
+index 645c6be..1af3cb4 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -63,6 +63,9 @@ pub struct Config {
+     /// Whether to enable the default keybindings
+     #[serde(default = "default_true")]
+     pub default_keybindings: bool,
++    /// Whether to use vim-like modal keybindings (Insert and Normal modes)
++    #[serde(default)]
++    pub modal_keybindings: bool,
+     /// Custom device name for Signal linking (defaults to "gurk@{hostname}")
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub device_name: Option<NonEmptyString>,
+@@ -239,6 +242,7 @@ impl Config {
+             colored_messages: false,
+             image_height: default_image_height(),
+             default_keybindings: true,
++            modal_keybindings: false,
+             keybindings: ModeKeybindingConfig::default(),
+             device_name: None,
+             replace_emoji_with_names: false,
+diff --git a/src/lib.rs b/src/lib.rs
+index 4cdcc10..0afb7cb 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -21,3 +21,6 @@ pub mod signal;
+ pub mod storage;
+ pub mod ui;
+ pub mod util;
++
++#[cfg(test)]
++mod modal_tests;
+diff --git a/src/modal_tests.rs b/src/modal_tests.rs
+new file mode 100644
+index 0000000..0a75df8
+--- /dev/null
++++ b/src/modal_tests.rs
+@@ -0,0 +1,201 @@
++use std::str::FromStr;
++
++use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
++use tokio::sync::mpsc;
++use uuid::Uuid;
++
++use crate::app::App;
++use crate::command::{Command, KeySequence, ModeKeybindingConfig, WindowMode, get_keybindings};
++use crate::config::{Config, User};
++use crate::data::{Channel, ChannelId, GroupData, Message, TypingSet};
++use crate::event::Event;
++use crate::signal::{GroupMasterKeyBytes, SignalManager};
++use crate::signal::test::SignalManagerMock;
++use crate::storage::{SqliteStorage, Storage};
++
++async fn test_app(modal_keybindings: bool) -> App {
++    let url = "sqlite::memory:".parse().unwrap();
++    let mut storage = SqliteStorage::open_unencrypted(&url).await.unwrap();
++
++    let signal_manager = SignalManagerMock::new();
++    let channel_id = ChannelId::User(Uuid::new_v4());
++    let channel = Channel {
++        id: channel_id,
++        name: "test".to_string(),
++        group_data: Some(GroupData {
++            master_key_bytes: GroupMasterKeyBytes::default(),
++            members: vec![signal_manager.user_id()],
++            revision: 1,
++        }),
++        unread_messages: 1,
++        muted: false,
++        typing: TypingSet::GroupTyping(Default::default()),
++        expire_timer: None,
++    };
++    storage.store_channel(&channel);
++    storage.store_message(
++        channel_id,
++        &Message {
++            from_id: signal_manager.user_id(),
++            message: Some("First message".to_string()),
++            arrived_at: 0,
++            quote: Default::default(),
++            attachments: Default::default(),
++            reactions: Default::default(),
++            receipt: Default::default(),
++            body_ranges: Default::default(),
++            send_failed: Default::default(),
++            attachment_downloads: Default::default(),
++            edit: Default::default(),
++            edited: Default::default(),
++            deleted: Default::default(),
++            expire_timer: None,
++            expires_at: None,
++            link_previews: Default::default(),
++        },
++    );
++
++    let mut config = Config::with_user(User {
++        display_name: "Tyler Durden".to_string(),
++    });
++    config.notifications.enabled = false;
++    config.modal_keybindings = modal_keybindings;
++    let (mut app, _events): (App, mpsc::UnboundedReceiver<Event>) =
++        App::try_new(config, Box::new(signal_manager), Box::new(storage)).unwrap();
++    app.channels.state.select(Some(0));
++    app
++}
++
++fn key(c: char) -> KeyEvent {
++    KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
++}
++
++fn esc() -> KeyEvent {
++    KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
++}
++
++async fn press(app: &mut App, c: char) {
++    app.on_key(key(c)).await.unwrap();
++}
++
++#[test]
++fn key_sequence_parses_space_separated_combinations() {
++    let seq = KeySequence::from_str("space e").unwrap();
++    assert_eq!(seq.len(), 2);
++    assert_ne!(seq, KeySequence::from_str("space").unwrap());
++    assert!(KeySequence::from_str("").is_err());
++}
++
++#[test]
++fn modal_defaults_bind_space_e_to_toggle_channel_list() {
++    let kb = get_keybindings(&ModeKeybindingConfig::new(), true, true).unwrap();
++    let normal = kb.get(&WindowMode::Normal).unwrap();
++    let seq = KeySequence::from_str("space e").unwrap();
++    assert_eq!(normal.get(&seq), Some(&Command::ToggleChannelList));
++
++    let insert = kb.get(&WindowMode::Insert).unwrap();
++    assert_eq!(
++        insert.get(&KeySequence::from_str("esc").unwrap()),
++        Some(&Command::EnterNormalMode)
++    );
++    assert!(!insert.contains_key(&seq));
++}
++
++#[test]
++fn non_modal_defaults_have_no_multi_key_sequences() {
++    let kb = get_keybindings(&ModeKeybindingConfig::new(), true, false).unwrap();
++    for bindings in kb.values() {
++        assert!(bindings.keys().all(|seq| seq.len() == 1));
++    }
++    assert!(
++        !kb.get(&WindowMode::Normal)
++            .unwrap()
++            .contains_key(&KeySequence::from_str("space").unwrap())
++    );
++}
++
++#[test]
++fn config_parses_modal_and_sequence_keybindings() {
++    let config: Config = toml::from_str(
++        r#"
++modal_keybindings = true
++
++[user]
++display_name = "Test"
++
++[keybindings.normal]
++"space e" = "toggle_channel_list"
++"#,
++    )
++    .unwrap();
++    assert!(config.modal_keybindings);
++    let seq = KeySequence::from_str("space e").unwrap();
++    assert_eq!(
++        config
++            .keybindings
++            .get(&WindowMode::Normal)
++            .unwrap()
++            .get(&seq)
++            .map(String::as_str),
++        Some("toggle_channel_list")
++    );
++
++    let default: Config = toml::from_str(
++        r#"
++[user]
++display_name = "Test"
++"#,
++    )
++    .unwrap();
++    assert!(!default.modal_keybindings);
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn modal_typing_escape_normal_and_space_e_toggle() {
++    let mut app = test_app(true).await;
++    assert!(app.is_insert_mode());
++    assert!(app.is_channel_list_shown());
++
++    // Insert mode types spaces and letters normally.
++    press(&mut app, 'a').await;
++    press(&mut app, ' ').await;
++    press(&mut app, 'e').await;
++    assert_eq!(app.input.data, "a e");
++    assert!(app.is_channel_list_shown());
++
++    // Esc switches to normal mode.
++    app.on_key(esc()).await.unwrap();
++    assert!(!app.is_insert_mode());
++
++    // Unbound printable keys are swallowed in normal mode, not inserted.
++    press(&mut app, 'z').await;
++    assert_eq!(app.input.data, "a e");
++
++    // Leader sequence toggles the channel list.
++    press(&mut app, ' ').await;
++    assert!(!app.is_insert_mode());
++    assert!(app.is_channel_list_shown());
++    press(&mut app, 'e').await;
++    assert!(!app.is_channel_list_shown());
++
++    // And toggles back.
++    press(&mut app, ' ').await;
++    press(&mut app, 'e').await;
++    assert!(app.is_channel_list_shown());
++
++    // i returns to insert mode.
++    press(&mut app, 'i').await;
++    assert!(app.is_insert_mode());
++    press(&mut app, 'x').await;
++    assert_eq!(app.input.data, "a ex");
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn non_modal_typing_still_inserts_space_and_e() {
++    let mut app = test_app(false).await;
++    press(&mut app, 'a').await;
++    press(&mut app, ' ').await;
++    press(&mut app, 'e').await;
++    assert_eq!(app.input.data, "a e");
++    assert!(app.is_channel_list_shown());
++}
+diff --git a/src/ui/draw.rs b/src/ui/draw.rs
+index 149893e..a0bda43 100644
+--- a/src/ui/draw.rs
++++ b/src/ui/draw.rs
+@@ -220,6 +220,18 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
+         (false, true) => "Input (Multiline)",
+         (false, false) => "Input",
+     };
++    let title = if app.config.modal_keybindings {
++        format!(
++            "{title} [{}]",
++            if app.is_insert_mode() {
++                "INSERT"
++            } else {
++                "NORMAL"
++            }
++        )
++    } else {
++        title.to_string()
++    };
+ 
+     let input = Paragraph::new(Text::from(wrapped_input))
+         .block(Block::default().borders(Borders::ALL).title(title));
+@@ -946,6 +958,7 @@ fn help_commands<'a>() -> Vec<Line<'a>> {
+ fn bindings(app: &App) -> Vec<Line<'_>> {
+     [
+         WindowMode::Normal,
++        WindowMode::Insert,
+         WindowMode::Anywhere,
+         WindowMode::Help,
+         WindowMode::ChannelModal,
