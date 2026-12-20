@@ -9,12 +9,15 @@ The patch lives in `modal-keybindings.patch`. The main changes:
 - `modal_keybindings = true` config option enables Insert/Normal modes.
   Gurk starts in Insert mode; `esc` enters Normal mode, `i`/`a`/`shift-i`/`shift-a`
   return to Insert mode, `h`/`j`/`k`/`l` move the cursor or select messages,
+  `shift-j`/`shift-k` scroll a selected message taller than the messages pane,
   and `space e` toggles the channel list, `space p` opens the channel picker,
   `space m` toggles mute.
+- Long messages are no longer truncated with `[...]`; a selected tall message
+  scrolls line by line with `shift-j`/`shift-k` in Normal mode.
 - Keybinding entries accept whitespace-separated key sequences, e.g.
   `"space e" = "toggle_channel_list"`.
 - New commands: `enter_normal_mode`, `enter_insert_mode`, `append_insert_mode`,
-  `insert_mode_at_start`, `insert_mode_at_end`.
+  `insert_mode_at_start`, `insert_mode_at_end`, and `scroll messages up|down line`.
 - The input box title shows `[INSERT]` or `[NORMAL]` when modal keybindings are enabled.
 
 Without `modal_keybindings = true` the original gurk keybinding behavior is unchanged.

@@ -1,8 +1,8 @@
 diff --git a/README.md b/README.md
-index 68c95e8..fc3582e 100644
+index 68c95e8..12fd034 100644
 --- a/README.md
 +++ b/README.md
-@@ -175,13 +175,25 @@ The data directory (for messages, Signal database, attachments) is determined by
+@@ -175,13 +175,26 @@ The data directory (for messages, Signal database, attachments) is determined by
  ## Custom keybindings
  The default keybindings can be overwritten at startup by configuring
  keybindings in `gurk.toml` using the format `keybindings.<mode>.<keycombination> =
@@ -21,8 +21,9 @@ index 68c95e8..fc3582e 100644
 +printable keys edit the message; `esc` switches to Normal mode, where keys and
 +key sequences are commands and unbound printable keys are ignored. Defaults in
 +Normal mode include `i`/`a` to return to Insert mode, `h`/`j`/`k`/`l` for
-+cursor/message movement, and leader sequences `space e` (toggle channel list),
-+`space p` (channel picker) and `space m` (toggle mute).
++cursor/message movement, `shift-j`/`shift-k` to scroll the selected message that
++is taller than the messages pane, and leader sequences `space e` (toggle channel
++list), `space p` (channel picker) and `space m` (toggle mute).
 +
 +The default modal keybindings are stored under `insert` and `normal` modes.
 +Legacy non-modal bindings remain under `normal` when `modal_keybindings = false`.
@@ -30,7 +31,16 @@ index 68c95e8..fc3582e 100644
  ### Supported commands
  ```
  help
-@@ -207,6 +219,12 @@ delete_message
+@@ -189,7 +202,7 @@ quit
+ toggle_channel_modal
+ toggle_multiline
+ react
+-scroll help up|down entry
++scroll help|messages up|down entry|line
+ move_text previous|next character|word|line
+ select_channel previous|next
+ select_channel_modal previous|next
+@@ -207,6 +220,12 @@ delete_message
  open_url
  open_file
  toggle_mute_channel
@@ -43,7 +53,7 @@ index 68c95e8..fc3582e 100644
  ```
  
  ### Example configuration
-@@ -215,6 +233,7 @@ toggle_mute_channel
+@@ -215,6 +234,7 @@ toggle_mute_channel
  display_name = "Your name"
  
  default_keybindings = true
@@ -51,8 +61,75 @@ index 68c95e8..fc3582e 100644
  
  [keybindings.anywhere]
  ctrl-c = ""
+diff --git a/src/app/channel.rs b/src/app/channel.rs
+index eefeca5..0dd8ee8 100644
+--- a/src/app/channel.rs
++++ b/src/app/channel.rs
+@@ -24,6 +24,8 @@ pub(crate) struct ChannelPosition {
+     ///
+     /// None = newest
+     pub(crate) viewport_bottom: Option<u64>,
++    /// First visible line of the selected message
++    pub(crate) selected_scroll: usize,
+ }
+ 
+ impl App {
+@@ -60,6 +62,7 @@ impl App {
+         {
+             pos.selected = None;
+             pos.viewport_bottom = None;
++            pos.selected_scroll = 0;
+         }
+     }
+ 
+@@ -89,14 +92,19 @@ impl App {
+         let Some(selected) = pos.selected else {
+             // first press: select the bottom-most message, don't move yet
+             pos.selected = pos.viewport_bottom.or_else(|| window.newest());
++            pos.selected_scroll = 0;
+             return;
+         };
+         match window.older(selected) {
+-            Some(prev) => pos.selected = Some(prev),
++            Some(prev) => {
++                pos.selected = Some(prev);
++                pos.selected_scroll = 0;
++            }
+             None if !window.at_oldest() => {
+                 window.extend_older(&*self.storage, PAGE);
+                 if let Some(older) = window.older(selected) {
+                     pos.selected = Some(older);
++                    pos.selected_scroll = 0;
+                 }
+             }
+             None => {} // at the oldest message
+@@ -112,11 +120,15 @@ impl App {
+             return;
+         };
+         match window.newer(cur) {
+-            Some(next) => pos.selected = Some(next),
++            Some(next) => {
++                pos.selected = Some(next);
++                pos.selected_scroll = 0;
++            }
+             None if !window.at_newest() => {
+                 window.extend_newer(&*self.storage, PAGE);
+                 if let Some(newer) = window.newer(cur) {
+                     pos.selected = Some(newer);
++                    pos.selected_scroll = 0;
+                 }
+             }
+             None => {} // at the newest message
+@@ -373,6 +385,7 @@ impl App {
+             pos.selected = window
+                 .older(arrived_at)
+                 .or_else(|| window.newer(arrived_at));
++            pos.selected_scroll = 0;
+         }
+         if pos.viewport_bottom == Some(arrived_at) {
+             pos.viewport_bottom = window.older(arrived_at);
 diff --git a/src/app/input.rs b/src/app/input.rs
-index b88d014..985d414 100644
+index b88d014..b04f256 100644
 --- a/src/app/input.rs
 +++ b/src/app/input.rs
 @@ -13,7 +13,8 @@ use presage::libsignal_service::sender::AttachmentSpec;
@@ -105,7 +182,39 @@ index b88d014..985d414 100644
  impl App {
      async fn on_command(&mut self, command: Command) -> anyhow::Result<()> {
          match command {
-@@ -111,14 +145,49 @@ impl App {
+@@ -47,6 +81,7 @@ impl App {
+                 self.on_pgup()
+             }
+             Command::SelectMessage(MoveDirection::Next, MoveAmountVisual::Entry) => self.on_pgdn(),
++            Command::SelectMessage(..) => {}
+             Command::KillBackwardLine => self.get_input().on_delete_line(),
+             Command::KillWord => self.get_input().on_delete_word(),
+             Command::CopyMessage(_) => self.copy_selection(),
+@@ -106,19 +141,73 @@ impl App {
+                 // TODO: prevent overscrolling
+                 self.help_scroll.0 += 1
+             }
++            Command::Scroll(Widget::Messages, direction, MoveAmountVisual::Line) => {
++                if let Some(channel_id) = self.selected_channel_id() {
++                    let newest = self.window.as_ref().and_then(|window| window.newest());
++                    let pos = self.positions.entry(channel_id).or_default();
++                    if pos.selected.is_none() {
++                        pos.selected = pos.viewport_bottom.or(newest);
++                        pos.selected_scroll = 0;
++                    }
++                    match direction {
++                        DirectionVertical::Down => {
++                            pos.selected_scroll = pos.selected_scroll.saturating_add(1);
++                        }
++                        DirectionVertical::Up => {
++                            pos.selected_scroll = pos.selected_scroll.saturating_sub(1);
++                        }
++                    }
++                }
++            }
++            Command::Scroll(..) => {}
+             Command::ToggleMuteChannel => self.toggle_mute_channel(),
+             Command::ToggleChannelList => self.toggle_channel_list(),
              Command::OpenEditor => {
                  self.open_editor_requested = true;
              }
@@ -155,7 +264,7 @@ index b88d014..985d414 100644
              && self.input.try_complete_emoji()
          {
              return Ok(());
-@@ -126,51 +195,56 @@ impl App {
+@@ -126,51 +215,56 @@ impl App {
          // Tab not consumed or different key, stop any active completion cycle.
          self.input.completion_partial = None;
  
@@ -252,7 +361,7 @@ index b88d014..985d414 100644
          }
          Ok(())
      }
-@@ -390,13 +464,28 @@ impl App {
+@@ -390,13 +484,28 @@ impl App {
          Some(())
      }
  
@@ -285,7 +394,7 @@ index b88d014..985d414 100644
          } else if self.is_multiline_input {
              vec![
                  WindowMode::Anywhere,
-@@ -411,19 +500,53 @@ impl App {
+@@ -411,19 +520,53 @@ impl App {
              ]
          } else {
              vec![WindowMode::Anywhere, WindowMode::Normal]
@@ -408,7 +517,7 @@ index 8bc4eb5..34fdcd0 100644
          self.show_channel_list
      }
 diff --git a/src/command.rs b/src/command.rs
-index 5a5f188..f568800 100644
+index 5a5f188..855c25f 100644
 --- a/src/command.rs
 +++ b/src/command.rs
 @@ -1,15 +1,89 @@
@@ -504,7 +613,23 @@ index 5a5f188..f568800 100644
  pub type ModeKeybinding = HashMap<WindowMode, Keybinding>;
  
  #[derive(
-@@ -137,6 +211,7 @@ pub enum WindowMode {
+@@ -26,6 +100,7 @@ pub type ModeKeybinding = HashMap<WindowMode, Keybinding>;
+ pub enum Widget {
+     #[default]
+     Help,
++    Messages,
+ }
+ 
+ #[derive(
+@@ -95,6 +170,7 @@ pub enum MoveAmountText {
+ pub enum MoveAmountVisual {
+     #[default]
+     Entry,
++    Line,
+     // HalfScreen,
+     // Screen,
+ }
+@@ -137,6 +213,7 @@ pub enum WindowMode {
      Multiline,
      MessageSelected,
      Normal,
@@ -512,7 +637,19 @@ index 5a5f188..f568800 100644
  }
  
  #[derive(
-@@ -236,6 +311,16 @@ pub enum Command {
+@@ -164,7 +241,10 @@ pub enum Command {
+     ToggleMultiline,
+     #[strum(props(desc = "Sends emoji from input line as reaction on selected message."))]
+     React(Option<String>),
+-    #[strum(props(desc = "Scroll a widget", usage = "scroll help up|down entry"))]
++    #[strum(props(
++        desc = "Scroll a widget",
++        usage = "scroll help|messages up|down entry|line"
++    ))]
+     #[strum(serialize = "scroll", to_string = "scroll {0} {1} {2}")]
+     Scroll(Widget, DirectionVertical, MoveAmountVisual),
+     #[strum(props(
+@@ -236,6 +316,16 @@ pub enum Command {
      DeleteMessage,
      #[strum(props(desc = "Force full screen redraw"))]
      Redraw,
@@ -529,7 +666,7 @@ index 5a5f188..f568800 100644
  }
  
  #[derive(Clone, Debug)]
-@@ -551,6 +636,41 @@ pagedown = "scroll help down entry"
+@@ -551,6 +641,43 @@ pagedown = "scroll help down entry"
  pageup = "scroll help up entry"
  "#;
  
@@ -555,6 +692,8 @@ index 5a5f188..f568800 100644
 +    bind("l", "move_text next character");
 +    bind("j", "select_message next entry");
 +    bind("k", "select_message previous entry");
++    bind("shift-j", "scroll messages down line");
++    bind("shift-k", "scroll messages up line");
 +    bind("i", "enter_insert_mode");
 +    bind("a", "append_insert_mode");
 +    bind("shift-i", "insert_mode_at_start");
@@ -571,7 +710,7 @@ index 5a5f188..f568800 100644
  fn merge_keybinding_configs(mkb1: &mut ModeKeybindingConfig, mkb2: ModeKeybindingConfig) {
      for (mode, kb2) in mkb2 {
          mkb1.entry(mode).or_default().extend(kb2);
-@@ -560,9 +680,14 @@ fn merge_keybinding_configs(mkb1: &mut ModeKeybindingConfig, mkb2: ModeKeybindin
+@@ -560,9 +687,14 @@ fn merge_keybinding_configs(mkb1: &mut ModeKeybindingConfig, mkb2: ModeKeybindin
  pub fn get_keybindings(
      keybinding_config: &ModeKeybindingConfig,
      default_bindings: bool,
@@ -587,7 +726,7 @@ index 5a5f188..f568800 100644
      } else {
          HashMap::new()
      };
-@@ -582,10 +707,10 @@ fn parse_mode_keybindings(
+@@ -582,10 +714,10 @@ fn parse_mode_keybindings(
  
  fn parse_keybindings(kbc: &KeybindingConfig) -> Result<Keybinding, CommandParseError> {
      let mut keybindings = Keybinding::new();
@@ -600,7 +739,7 @@ index 5a5f188..f568800 100644
          }
      }
      Ok(keybindings)
-@@ -604,14 +729,15 @@ mod tests {
+@@ -604,14 +736,15 @@ mod tests {
  
      #[test]
      fn default_keybindings_parse() {
@@ -654,10 +793,10 @@ index 4cdcc10..0afb7cb 100644
 +mod modal_tests;
 diff --git a/src/modal_tests.rs b/src/modal_tests.rs
 new file mode 100644
-index 0000000..0a75df8
+index 0000000..b1a4fec
 --- /dev/null
 +++ b/src/modal_tests.rs
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,224 @@
 +use std::str::FromStr;
 +
 +use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -665,7 +804,10 @@ index 0000000..0a75df8
 +use uuid::Uuid;
 +
 +use crate::app::App;
-+use crate::command::{Command, KeySequence, ModeKeybindingConfig, WindowMode, get_keybindings};
++use crate::command::{
++    Command, DirectionVertical, KeySequence, ModeKeybindingConfig, MoveAmountVisual, Widget,
++    WindowMode, get_keybindings,
++};
 +use crate::config::{Config, User};
 +use crate::data::{Channel, ChannelId, GroupData, Message, TypingSet};
 +use crate::event::Event;
@@ -759,6 +901,26 @@ index 0000000..0a75df8
 +        Some(&Command::EnterNormalMode)
 +    );
 +    assert!(!insert.contains_key(&seq));
++
++    let shift_j = KeySequence::from_str("shift-j").unwrap();
++    assert_eq!(
++        normal.get(&shift_j),
++        Some(&Command::Scroll(
++            Widget::Messages,
++            DirectionVertical::Down,
++            MoveAmountVisual::Line
++        ))
++    );
++    let shift_k = KeySequence::from_str("shift-k").unwrap();
++    assert_eq!(
++        normal.get(&shift_k),
++        Some(&Command::Scroll(
++            Widget::Messages,
++            DirectionVertical::Up,
++            MoveAmountVisual::Line
++        ))
++    );
++    assert!(!insert.contains_key(&shift_j));
 +}
 +
 +#[test]
@@ -860,7 +1022,7 @@ index 0000000..0a75df8
 +    assert!(app.is_channel_list_shown());
 +}
 diff --git a/src/ui/draw.rs b/src/ui/draw.rs
-index 149893e..a0bda43 100644
+index 149893e..3b3d81e 100644
 --- a/src/ui/draw.rs
 +++ b/src/ui/draw.rs
 @@ -220,6 +220,18 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
@@ -882,7 +1044,104 @@ index 149893e..a0bda43 100644
  
      let input = Paragraph::new(Text::from(wrapped_input))
          .block(Block::default().borders(Borders::ALL).title(title));
-@@ -946,6 +958,7 @@ fn help_commands<'a>() -> Vec<Line<'a>> {
+@@ -324,7 +336,8 @@ fn draw_messages(f: &mut Frame, app: &mut App, area: Rect) {
+     }
+ 
+     // build candidates and fit them into the viewport
+-    let (items, ats, heights, images) = build_candidates(app, bottom, width, height, pos.selected);
++    let (items, ats, heights, images, selected_scroll) =
++        build_candidates(app, bottom, width, height, pos.selected, pos.selected_scroll);
+     let selected_pos = selected.and_then(|s| ats.iter().position(|&at| at == s));
+     let (start, end) = fit_window(&heights, height, selected_pos);
+ 
+@@ -364,7 +377,9 @@ fn draw_messages(f: &mut Frame, app: &mut App, area: Rect) {
+     let new_bottom = ats[start];
+     let at_tail = window.at_newest() && window.newest() == Some(new_bottom);
+     let channel_id = window.channel_id();
+-    app.positions.entry(channel_id).or_default().viewport_bottom = (!at_tail).then_some(new_bottom);
++    let pos = app.positions.entry(channel_id).or_default();
++    pos.viewport_bottom = (!at_tail).then_some(new_bottom);
++    pos.selected_scroll = selected_scroll;
+ }
+ 
+ fn build_candidates(
+@@ -373,11 +388,13 @@ fn build_candidates(
+     width: usize,
+     height: usize,
+     until: Option<u64>,
++    selected_scroll: usize,
+ ) -> (
+     Vec<ListItem<'static>>,
+     Vec<u64>,
+     Vec<usize>,
+     Vec<Vec<ImagePlacement>>,
++    usize,
+ ) {
+     let Some(window) = app.window.as_ref() else {
+         return Default::default();
+@@ -423,6 +440,7 @@ fn build_candidates(
+     let mut items_ats: Vec<u64> = Vec::new();
+     let mut heights: Vec<usize> = Vec::new();
+     let mut images: Vec<Vec<ImagePlacement>> = Vec::new();
++    let mut clamped_selected_scroll = 0;
+ 
+     let mut candidates = candidates.iter().enumerate().peekable();
+     while let Some((idx, msg)) = candidates.next() {
+@@ -455,6 +473,17 @@ fn build_candidates(
+             app.config.replace_emoji_with_names,
+         ) {
+             let placements = add_image_rows(app, msg, prefix_width, width, height, &mut lines);
++            let full_height = lines.len();
++            let offset = if until == Some(msg.arrived_at) {
++                let offset = selected_scroll.min(full_height.saturating_sub(height));
++                clamped_selected_scroll = offset;
++                offset
++            } else {
++                0
++            };
++            if full_height > height {
++                lines = lines.into_iter().skip(offset).take(height).collect();
++            }
+             heights.push(lines.len());
+             items.push(ListItem::new(Text::from(lines)));
+             items_ats.push(msg.arrived_at);
+@@ -462,7 +491,13 @@ fn build_candidates(
+         }
+     }
+ 
+-    (items, items_ats, heights, images)
++    (
++        items,
++        items_ats,
++        heights,
++        images,
++        clamped_selected_scroll,
++    )
+ }
+ 
+ /// Inline image of a message: the image is drawn below the text over reserved empty rows
+@@ -624,7 +659,7 @@ fn message_lines(
+     msg: &Message,
+     prefix: &str,
+     width: usize,
+-    height: usize,
++    _height: usize,
+     show_receipt: ShowReceipt,
+     date_division: Option<String>,
+     unread_messages_division: Option<String>,
+@@ -755,11 +790,6 @@ fn message_lines(
+         );
+     }
+ 
+-    if spans.len() > height {
+-        // span is too big to be shown fully
+-        spans.resize(height - 1, Line::from(""));
+-        spans.push(Line::from(format!("{prefix}[...]")));
+-    }
+     Some(spans)
+ }
+ 
+@@ -946,6 +976,7 @@ fn help_commands<'a>() -> Vec<Line<'a>> {
  fn bindings(app: &App) -> Vec<Line<'_>> {
      [
          WindowMode::Normal,
@@ -890,3 +1149,122 @@ index 149893e..a0bda43 100644
          WindowMode::Anywhere,
          WindowMode::Help,
          WindowMode::ChannelModal,
+@@ -1673,6 +1704,118 @@ mod tests {
+         assert!(display_date_line(u64::MAX, Some(0), WIDTH).is_none());
+         assert!(display_date_line(u64::MAX, None, WIDTH).is_some());
+     }
++
++    #[test]
++    fn test_display_tall_message_is_not_truncated() {
++        let names = name_resolver();
++        let text = (0..30)
++            .map(|i| format!("line {i:02}"))
++            .collect::<Vec<_>>()
++            .join("\n");
++        let msg = Message {
++            message: Some(text),
++            ..test_message()
++        };
++        let lines = message_lines(
++            &names,
++            &msg,
++            PREFIX,
++            WIDTH,
++            HEIGHT,
++            ShowReceipt::Never,
++            None,
++            None,
++            false,
++            false,
++        )
++        .unwrap();
++        let rendered = lines
++            .iter()
++            .map(|line| {
++                line.spans
++                    .iter()
++                    .map(|span| span.content.as_ref())
++                    .collect::<String>()
++            })
++            .collect::<Vec<_>>();
++        assert_eq!(rendered.len(), 30);
++        assert!(rendered[0].contains("line 00"));
++        assert!(rendered[29].contains("line 29"));
++        assert!(!rendered.iter().any(|line| line.contains("[...]")));
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn test_tall_selected_message_can_be_scrolled_to_the_end() {
++        use crate::app::tests::test_app;
++        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
++        use ratatui::Terminal;
++        use ratatui::backend::TestBackend;
++
++        let (mut app, _events, _sent_messages) = test_app().await;
++        let channel_id = app.channels().first().unwrap().id;
++        let text = (0..40)
++            .map(|i| format!("line {i:02}"))
++            .collect::<Vec<_>>()
++            .join("\n");
++        let msg = Message::new(app.user_id, Some(text), [], 1000, Vec::new());
++        app.store_message(channel_id, msg);
++        app.config.modal_keybindings = true;
++        app.mode_keybindings =
++            crate::command::get_keybindings(&Default::default(), true, true).unwrap();
++
++        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
++        let screen_text = |terminal: &Terminal<TestBackend>| {
++            let buffer = terminal.backend().buffer();
++            (0..20)
++                .map(|y| {
++                    (0..100)
++                        .map(|x| buffer[(x, y)].symbol())
++                        .collect::<String>()
++                })
++                .collect::<Vec<_>>()
++        };
++        macro_rules! press {
++            ($app:expr, $code:expr, $modifiers:expr) => {{
++                $app.on_key(KeyEvent::new($code, $modifiers))
++                    .await
++                    .unwrap();
++            }};
++        }
++
++        // Enter normal mode and select the newest (tall) message from its first line.
++        press!(app, KeyCode::Esc, KeyModifiers::NONE);
++        press!(app, KeyCode::Char('k'), KeyModifiers::NONE);
++        terminal.draw(|f| draw(f, &mut app)).unwrap();
++        let rows = screen_text(&terminal);
++        assert!(rows.iter().any(|row| row.contains("line 00")), "{rows:#?}");
++
++        // Shift-J scrolls down inside the tall message; Shift-K scrolls back up.
++        press!(app, KeyCode::Char('J'), KeyModifiers::SHIFT);
++        terminal.draw(|f| draw(f, &mut app)).unwrap();
++        let rows = screen_text(&terminal);
++        assert!(!rows.iter().any(|row| row.contains("line 00")), "{rows:#?}");
++        assert!(rows.iter().any(|row| row.contains("line 01")), "{rows:#?}");
++        press!(app, KeyCode::Char('K'), KeyModifiers::SHIFT);
++        terminal.draw(|f| draw(f, &mut app)).unwrap();
++        let rows = screen_text(&terminal);
++        assert!(rows.iter().any(|row| row.contains("line 00")), "{rows:#?}");
++
++        // Scrolling down within the tall message eventually reaches its last line.
++        let mut steps = 0;
++        while !screen_text(&terminal)
++            .iter()
++            .any(|row| row.contains("line 39"))
++            && steps < 100
++        {
++            press!(app, KeyCode::Char('J'), KeyModifiers::SHIFT);
++            terminal.draw(|f| draw(f, &mut app)).unwrap();
++            steps += 1;
++        }
++        assert!(steps < 100, "message could not be scrolled to the end");
++        let rows = screen_text(&terminal);
++        assert!(rows.iter().any(|row| row.contains("line 39")), "{rows:#?}");
++        assert!(!rows.iter().any(|row| row.contains("[...]")), "{rows:#?}");
++    }
+ }
+ 
+ #[cfg(test)]
